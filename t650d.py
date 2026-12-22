@@ -137,6 +137,7 @@ class Pad:
         self.on_frame = on_frame
         self.rx = None          # opened by start()/reopen(); None while no receiver is present
         self._rx_missing = False
+        self._raw_failing = False   # pad asleep/off: log the failed set_raw once, not on every 10 s poll
         self.idx = self.fi = None
         self.xsize, self.ysize, self.flip_y, self.units_per_mm = 2832, 2364, True, 23.6
         self.connected = False
@@ -160,6 +161,7 @@ class Pad:
         except OSError:
             pass
         self.rx = None
+        self.connected = False      # no receiver -> no pad; stops the 30 s raw-mode check touching rx
         try:
             self.rx = Receiver()
         except (RuntimeError, OSError) as e:
@@ -201,9 +203,12 @@ class Pad:
             try:
                 self.rx.request(self.idx, self.fi, 2, bytes([self.RAW_ON if on else self.RAW_OFF]))
                 self.log.info("raw mode %s", "on" if on else "off")
+                self._raw_failing = False
                 return True
             except (IOError, TimeoutError) as e:
-                self.log.warning("set_raw(%s) failed: %s", on, e)
+                if not self._raw_failing:
+                    self.log.warning("set_raw(%s) failed: %s (retrying quietly until the pad answers)", on, e)
+                self._raw_failing = True
                 time.sleep(0.3)
         return False
 
@@ -339,7 +344,7 @@ def main():
                 time.sleep(0.2)
                 if not pad.lost() and pad.connect():
                     eng.upmm, eng.xsize, eng.ysize = pad.units_per_mm, pad.xsize, pad.ysize
-            if pad.connected and now - last_check > 30 and not eng.fingers:
+            if pad.connected and not pad.lost() and now - last_check > 30 and not eng.fingers:
                 last_check = now
                 try:  # re-assert raw mode if the pad reset itself
                     st = pad.rx.request(pad.idx, pad.fi, 1)[0]
@@ -350,6 +355,9 @@ def main():
                     pass
     except KeyboardInterrupt:
         pass
+    except Exception:
+        log.exception("crashed")   # pythonw has no console: keep the traceback in t650d.log
+        raise
     finally:
         eng.reset()
         pad.close()
